@@ -31,6 +31,7 @@
   let selectedPageId = null;
   let selectedTextKey = null;
   let selectedBlockId = null;
+  let selectedTextRange = null;
   let saveTimer = null;
   let fitTimer = null;
   let undoStack = [];
@@ -84,6 +85,7 @@
     const base = window.JERLocalStore.defaults();
     const value = Object.assign(base, raw || {});
     value.edits = value.edits && typeof value.edits === 'object' ? value.edits : {};
+    value.richEdits = value.richEdits && typeof value.richEdits === 'object' ? value.richEdits : {};
     value.customPages = Array.isArray(value.customPages) ? value.customPages : [];
     value.deletedPages = Array.isArray(value.deletedPages) ? value.deletedPages : [];
     value.pageOrder = Array.isArray(value.pageOrder) ? value.pageOrder : [];
@@ -100,6 +102,7 @@
   function cloneStateForHistory(value) {
     return {
       edits: deepClone(value.edits || {}),
+      richEdits: deepClone(value.richEdits || {}),
       customPages: deepClone(value.customPages || []),
       deletedPages: deepClone(value.deletedPages || []),
       pageOrder: deepClone(value.pageOrder || []),
@@ -117,14 +120,70 @@
     return null;
   }
 
-  function syncDomToState() {
-    root.querySelectorAll('[data-edit-key]').forEach((element) => {
-      state.edits[element.dataset.editKey] = element.innerText.replace(/\u00a0/g, ' ');
-    });
-    root.querySelectorAll('[data-custom-block-id]').forEach((element) => {
+  // Guardar únicamente texto, saltos de línea y colores válidos. Los cambios
+  // importados y el HTML pegado nunca se insertan sin pasar por este filtro.
+  function normalizedColor(value) {
+    const raw = String(value || '').trim().toLowerCase();
+    if (/^#[0-9a-f]{6}$/.test(raw)) return raw;
+    const short = raw.match(/^#([0-9a-f]{3})$/);
+    if (short) return '#' + short[1].split('').map((ch) => ch + ch).join('');
+    const rgb = raw.match(/^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*1(?:\.0+)?)?\s*\)$/);
+    if (rgb && rgb.slice(1).every((part) => Number(part) <= 255)) {
+      return '#' + rgb.slice(1).map((part) => Number(part).toString(16).padStart(2, '0')).join('');
+    }
+    return ({ black: '#000000', white: '#ffffff', red: '#ff0000', blue: '#0000ff', green: '#008000' })[raw] || '';
+  }
+
+  function sanitizeRichHtml(html) {
+    const template = document.createElement('template');
+    template.innerHTML = String(html || '');
+    function children(parent) {
+      let out = '';
+      Array.from(parent.childNodes).forEach((node) => {
+        if (node.nodeType === 1 && ['DIV', 'P'].includes(node.tagName)) {
+          if (out && !out.endsWith('<br>')) out += '<br>';
+          out += children(node);
+        } else {
+          out += walk(node);
+        }
+      });
+      return out;
+    }
+    function walk(node) {
+      if (node.nodeType === 3) return escapeHtml(node.nodeValue);
+      if (node.nodeType !== 1) return '';
+      if (node.tagName === 'BR') return '<br>';
+      const content = children(node);
+      const color = ['SPAN', 'FONT'].includes(node.tagName)
+        ? normalizedColor(node.style.color || node.getAttribute('color')) : '';
+      return color ? '<span style="color:' + color + '">' + content + '</span>' : content;
+    }
+    return children(template.content);
+  }
+
+  function restoreRichContent(element, html) {
+    if (typeof html === 'string') element.innerHTML = sanitizeRichHtml(html);
+  }
+
+  function captureElementText(element) {
+    const plain = element.innerText.replace(/\u00a0/g, ' ');
+    const hasMarkup = Boolean(element.querySelector('span, font, br, div, p'));
+    if (element.dataset.editKey) {
+      const key = element.dataset.editKey;
+      state.edits[key] = plain;
+      if (hasMarkup || key in state.richEdits) state.richEdits[key] = sanitizeRichHtml(element.innerHTML);
+    }
+    if (element.dataset.customBlockId) {
       const block = state.customBlocks.find((candidate) => candidate.id === element.dataset.customBlockId);
-      if (block) block.text = element.innerText.replace(/\u00a0/g, ' ');
-    });
+      if (block) {
+        block.text = plain;
+        if (hasMarkup || typeof block.html === 'string') block.html = sanitizeRichHtml(element.innerHTML);
+      }
+    }
+  }
+
+  function syncDomToState() {
+    root.querySelectorAll('[data-edit-key], [data-custom-block-id]').forEach(captureElementText);
   }
 
   function currentSnapshot() {
@@ -186,6 +245,7 @@
 
   function updateTextSelection(element) {
     root.querySelectorAll('.selected-text-element').forEach((item) => item.classList.remove('selected-text-element'));
+    if (selectedTextKey !== historyElementKey(element)) selectedTextRange = null;
     selectedTextKey = historyElementKey(element);
     selectedBlockId = element && element.dataset.customBlockId ? element.dataset.customBlockId : null;
     if (element && selectedTextKey) {
@@ -317,6 +377,7 @@
         element.dataset.editKey = pageId + '|' + role + '|' + index;
         const saved = state.edits[element.dataset.editKey];
         if (typeof saved === 'string') element.textContent = saved;
+        restoreRichContent(element, state.richEdits[element.dataset.editKey]);
       });
     }
     tag('.page-header h1', 'page-title');
@@ -343,6 +404,8 @@
     page.querySelector('.custom-page-copy').dataset.editKey = pageData.id + '|custom-text|0';
     if (typeof state.edits[pageData.id + '|custom-title|0'] === 'string') page.querySelector('.page-header h1').textContent = state.edits[pageData.id + '|custom-title|0'];
     if (typeof state.edits[pageData.id + '|custom-text|0'] === 'string') page.querySelector('.custom-page-copy').textContent = state.edits[pageData.id + '|custom-text|0'];
+    restoreRichContent(page.querySelector('.page-header h1'), state.richEdits[pageData.id + '|custom-title|0']);
+    restoreRichContent(page.querySelector('.custom-page-copy'), state.richEdits[pageData.id + '|custom-text|0']);
     return page;
   }
 
@@ -355,6 +418,7 @@
       node.className = 'editor-text-block';
       node.dataset.customBlockId = block.id;
       node.textContent = block.text || 'Escribe aquí…';
+      restoreRichContent(node, block.html);
       const before = elementsByLayoutKey(page, block.beforeKey);
       if (before && before.parentElement === parent) parent.insertBefore(node, before);
       else parent.appendChild(node);
@@ -417,6 +481,11 @@
       if (!(updated in state.edits)) state.edits[updated] = state.edits[key];
       delete state.edits[key];
     });
+    Object.keys(state.richEdits).filter((key) => key.startsWith(oldId + '|')).forEach((key) => {
+      const updated = newId + key.slice(oldId.length);
+      if (!(updated in state.richEdits)) state.richEdits[updated] = state.richEdits[key];
+      delete state.richEdits[key];
+    });
     Object.keys(state.elementStyles).filter((key) => key.startsWith('edit:' + oldId + '|')).forEach((key) => {
       const updated = 'edit:' + newId + key.slice(('edit:' + oldId).length);
       if (!(updated in state.elementStyles)) state.elementStyles[updated] = state.elementStyles[key];
@@ -454,6 +523,7 @@
       page.querySelectorAll('[data-edit-key]').forEach((element) => {
         const saved = state.edits[element.dataset.editKey];
         if (typeof saved === 'string') element.textContent = saved;
+        restoreRichContent(element, state.richEdits[element.dataset.editKey]);
         element.contentEditable = editing ? 'true' : 'false';
         element.classList.toggle('editing-text', editing);
         element.spellcheck = editing;
@@ -461,6 +531,7 @@
       page.querySelectorAll('[data-custom-block-id]').forEach((element) => {
         const block = (state.customBlocks || []).find((candidate) => candidate.id === element.dataset.customBlockId);
         if (block) element.textContent = block.text || '';
+        if (block) restoreRichContent(element, block.html);
         element.contentEditable = editing ? 'true' : 'false';
         element.classList.toggle('editing-text', editing);
         element.spellcheck = editing;
@@ -480,6 +551,7 @@
 
   function setEditing(enabled) {
     editing = Boolean(enabled);
+    selectedTextRange = null;
     editToggle.setAttribute('aria-pressed', String(editing));
     editToggle.textContent = editing ? 'Terminar edición' : 'Editar textos';
     root.querySelectorAll('[data-edit-key]').forEach((element) => {
@@ -582,6 +654,7 @@
     return Array.from(root.querySelectorAll('.report-page')).find((page) => page.dataset.pageId === selectedPageId) || null;
   }
 
+  root.addEventListener('pointerdown', () => { selectedTextRange = null; }, true);
   root.addEventListener('click', (event) => {
     const page = event.target.closest('.report-page');
     if (!page) return;
@@ -597,6 +670,28 @@
     updatePageNumbers();
   }, true);
 
+  document.addEventListener('selectionchange', () => {
+    const selection = window.getSelection();
+    if (!selection || !selection.rangeCount) return;
+    const range = selection.getRangeAt(0);
+    const start = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement;
+    const end = range.endContainer.nodeType === 1 ? range.endContainer : range.endContainer.parentElement;
+    const startText = start && start.closest('[data-edit-key], [data-custom-block-id]');
+    const endText = end && end.closest('[data-edit-key], [data-custom-block-id]');
+    if (startText && startText === endText && root.contains(startText) &&
+        (!selection.isCollapsed || root.contains(document.activeElement))) {
+      updateTextSelection(startText);
+      selectedTextRange = range.cloneRange();
+      const colored = start.closest('span[style*="color"], font[color]');
+      const currentColor = colored && normalizedColor(colored.style.color || colored.getAttribute('color'));
+      if (currentColor && Array.from(textColorSelect.options).some((option) => option.value === currentColor)) {
+        textColorSelect.value = currentColor;
+      }
+    } else if (root.contains(document.activeElement)) {
+      selectedTextRange = null;
+    }
+  });
+
   root.addEventListener('beforeinput', (event) => {
     const element = event.target;
     if (!editing || historyPaused || !element.isContentEditable || (!element.dataset.editKey && !element.dataset.customBlockId)) return;
@@ -605,11 +700,8 @@
 
   root.addEventListener('input', (event) => {
     const element = event.target;
-    if (element.dataset.editKey) state.edits[element.dataset.editKey] = element.innerText.replace(/\u00a0/g, ' ');
-    if (element.dataset.customBlockId) {
-      const block = state.customBlocks.find((candidate) => candidate.id === element.dataset.customBlockId);
-      if (block) block.text = element.innerText.replace(/\u00a0/g, ' ');
-    }
+    if (!element.dataset.editKey && !element.dataset.customBlockId) return;
+    captureElementText(element);
     debounceSave();
     scheduleAutoFit();
   });
@@ -725,19 +817,65 @@
   applyTextColorButton.addEventListener('click', async () => {
     const element = findTextElement(selectedTextKey);
     if (!element) {
-      notify('Primero haz clic en el texto o título que deseas colorear.', 'error');
+      notify('Primero selecciona una palabra o frase dentro del texto.', 'error');
+      return;
+    }
+    const selection = window.getSelection();
+    const current = selection && selection.rangeCount ? selection.getRangeAt(0) : null;
+    const range = current && element.contains(current.startContainer) && element.contains(current.endContainer)
+      ? current.cloneRange() : selectedTextRange;
+    if (!range || !element.contains(range.startContainer) || !element.contains(range.endContainer)) {
+      notify('Coloca el cursor donde vas a escribir o marca la palabra que deseas colorear.', 'error');
       return;
     }
     const color = textColorSelect.value;
     if (color && !Array.from(textColorSelect.options).some((option) => option.value === color)) return;
     pushHistory();
-    const currentStyle = Object.assign({}, state.elementStyles[selectedTextKey] || {});
-    if (color) currentStyle.color = color;
-    else delete currentStyle.color;
-    state.elementStyles[selectedTextKey] = currentStyle;
-    element.style.color = color;
+    // Las versiones anteriores coloreaban el cuadro entero; al usar el nuevo
+    // control se retira ese estilo para que solo quede coloreado el fragmento.
+    const savedStyle = state.elementStyles[selectedTextKey];
+    const previousWholeColor = savedStyle && savedStyle.color;
+    if (savedStyle && savedStyle.color) {
+      delete savedStyle.color;
+      element.style.color = '';
+    }
+    if (range.collapsed) {
+      element.focus();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      const applied = typeof document.execCommand === 'function' &&
+        document.execCommand('foreColor', false, color || getComputedStyle(element).color);
+      if (!applied) {
+        if (previousWholeColor) { savedStyle.color = previousWholeColor; element.style.color = previousWholeColor; }
+        notify('El navegador no pudo aplicar color al cursor. Marca el texto después de escribirlo.', 'error');
+        return;
+      }
+      selectedTextRange = selection.rangeCount ? selection.getRangeAt(0).cloneRange() : null;
+      captureElementText(element);
+      await saveNow();
+      notify('Color preparado para las palabras que escribas a continuación.', 'success');
+      return;
+    }
+    const fragment = range.extractContents();
+    if (fragment.querySelectorAll) fragment.querySelectorAll('span, font').forEach((node) => {
+      node.style.removeProperty('color');
+      node.removeAttribute('color');
+    });
+    const span = document.createElement('span');
+    span.style.color = color || getComputedStyle(element).color;
+    span.appendChild(fragment);
+    range.insertNode(span);
+    element.normalize();
+    captureElementText(element);
+    const updatedRange = document.createRange();
+    updatedRange.selectNodeContents(span);
+    selectedTextRange = updatedRange.cloneRange();
+    if (selection) {
+      selection.removeAllRanges();
+      selection.addRange(updatedRange);
+    }
     await saveNow();
-    notify(color ? 'Color aplicado al texto seleccionado.' : 'Color predeterminado restaurado.', 'success');
+    notify(color ? 'Color aplicado únicamente a la palabra o frase seleccionada.' : 'Color original restaurado en la selección.', 'success');
   });
   fontSizeDownButton.addEventListener('click', () => {
     const el = findTextElement(selectedTextKey); if (!el) return;
