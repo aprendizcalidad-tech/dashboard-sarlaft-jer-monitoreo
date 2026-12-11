@@ -23,6 +23,8 @@
   const applyFontSizeButton = document.getElementById('apply-font-size');
   const fontSizeDownButton = document.getElementById('font-size-down');
   const fontSizeUpButton = document.getElementById('font-size-up');
+  const textColorSelect = document.getElementById('text-color-select');
+  const applyTextColorButton = document.getElementById('apply-text-color');
   let state = window.JERLocalStore.defaults();
   let editing = false;
   let insertMode = false;
@@ -137,6 +139,8 @@
     if (applyFontSizeButton) applyFontSizeButton.disabled = !canSize;
     if (fontSizeDownButton) fontSizeDownButton.disabled = !canSize;
     if (fontSizeUpButton) fontSizeUpButton.disabled = !canSize;
+    if (textColorSelect) textColorSelect.disabled = !canSize;
+    if (applyTextColorButton) applyTextColorButton.disabled = !canSize;
   }
 
   function pushHistory() {
@@ -176,6 +180,7 @@
       const key = historyElementKey(element);
       const style = key && state.elementStyles[key];
       if (style && Number.isFinite(Number(style.fontSize))) element.style.fontSize = Number(style.fontSize) + 'px';
+      if (style && typeof style.color === 'string' && /^#[0-9a-f]{6}$/i.test(style.color)) element.style.color = style.color;
     });
   }
 
@@ -189,6 +194,13 @@
       const options = Array.from(fontSizeSelect.options).map((option) => Number(option.value));
       const nearest = options.reduce((best, value) => Math.abs(value - current) < Math.abs(best - current) ? value : best, options[0]);
       fontSizeSelect.value = String(nearest);
+      if (textColorSelect) {
+        const saved = state.elementStyles[selectedTextKey];
+        textColorSelect.value = saved && saved.color && Array.from(textColorSelect.options).some((option) => option.value === saved.color)
+          ? saved.color : '';
+      }
+    } else if (textColorSelect) {
+      textColorSelect.value = '';
     }
     updateHistoryButtons();
   }
@@ -710,6 +722,23 @@
     notify('Tamaño del texto seleccionado actualizado a ' + size + ' px.', 'success');
   }
   applyFontSizeButton.addEventListener('click', () => applySelectedFontSize(fontSizeSelect.value).catch((error) => notify(error.message, 'error')));
+  applyTextColorButton.addEventListener('click', async () => {
+    const element = findTextElement(selectedTextKey);
+    if (!element) {
+      notify('Primero haz clic en el texto o título que deseas colorear.', 'error');
+      return;
+    }
+    const color = textColorSelect.value;
+    if (color && !Array.from(textColorSelect.options).some((option) => option.value === color)) return;
+    pushHistory();
+    const currentStyle = Object.assign({}, state.elementStyles[selectedTextKey] || {});
+    if (color) currentStyle.color = color;
+    else delete currentStyle.color;
+    state.elementStyles[selectedTextKey] = currentStyle;
+    element.style.color = color;
+    await saveNow();
+    notify(color ? 'Color aplicado al texto seleccionado.' : 'Color predeterminado restaurado.', 'success');
+  });
   fontSizeDownButton.addEventListener('click', () => {
     const el = findTextElement(selectedTextKey); if (!el) return;
     applySelectedFontSize(Math.max(8, (parseFloat(getComputedStyle(el).fontSize) || 17) - 1));
@@ -793,7 +822,7 @@
     setEditing,
     setEnabled(enabled) {
       toolsEnabled = Boolean(enabled);
-      [editToggle, insertButton, addButton, deleteButton, upButton, downButton, logoButton, exportButton, importButton, applyFontFamilyButton, fontFamilySelect, fontSizeSelect].forEach((control) => { control.disabled = !enabled; });
+      [editToggle, insertButton, addButton, deleteButton, upButton, downButton, logoButton, exportButton, importButton, applyFontFamilyButton, fontFamilySelect, fontSizeSelect, textColorSelect, applyTextColorButton].forEach((control) => { control.disabled = !enabled; });
       if (!enabled) setInsertMode(false);
       updateHistoryButtons();
     },
